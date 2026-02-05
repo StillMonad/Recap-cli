@@ -51,7 +51,7 @@ sh ./recap.sh
 
 Menu highlights:
 
-- "Reprocess audio (manual)" — pick an audio file (sorted by newest); preview shows existing transcript and summary; always clears artifacts and reprocesses
+- "Reprocess audio (manual)" — pick an audio file (sorted by newest); preview shows existing transcript and summary; always clears artifacts and reprocesses. During transcription, a live progress bar is shown based on `whisper-cli -pp` output
 - "Reprocess summary (reuse transcript)" — rebuilds summary using existing transcript (skips re-transcription); useful when adjusting prompt or summary model
 - "Start watch loop" — automatically processes new audio in `WATCH_DIR`
 - "View summaries" — open a summary (newest first) with preview

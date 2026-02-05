@@ -162,6 +162,64 @@ open_text() {
   fi
 }
 
+# Render a simple progress bar: print in-place using carriage return
+print_progress_bar() {
+  pct=${1:-0}
+  width=${2:-30}
+  done=$((pct * width / 100))
+  [ $done -gt $width ] && done=$width
+  rest=$((width - done))
+  bar_done=$(printf "%${done}s" "" | tr ' ' '#')
+  bar_rest=$(printf "%${rest}s" "" | tr ' ' '-')
+  printf "\rTranscribing: [%s%s] %3d%%" "$bar_done" "$bar_rest" "$pct"
+}
+
+# Run whisper with --print-progress and render a progress bar.
+# Arguments: audio_path transcript_path
+transcribe_with_progress() {
+  audio="$1"
+  t="$2"
+
+  fifo="$(mktemp -u /tmp/recap_wprogress.XXXXXX)"
+  mkfifo "$fifo"
+  log="$(mktemp /tmp/recap_whisper.XXXXXX.log)"
+
+  # Start whisper-cli and stream its logs into FIFO
+  whisper-cli -ng \
+    -m "$WHISPER_MODEL_PATH" \
+    -f "$audio" \
+    -l ru \
+    -otxt \
+    -of "${t%.txt}" \
+    --carry-initial-prompt \
+    -np \
+    -pp >"$fifo" 2>&1 &
+  wpid=$!
+
+  # Consume output, update bar, and tee to log
+  pct=0
+  while IFS= read -r line; do
+    printf "%s\n" "$line" >>"$log"
+    last=$(printf "%s" "$line" | awk '{print $NF}')
+    case "$last" in
+    *%) val=${last%%%}; if [ "$val" -ge 0 ] 2>/dev/null; then pct=$val; print_progress_bar "$pct"; fi ;;
+    esac
+  done <"$fifo"
+
+  wait "$wpid"
+  status=$?
+  print_progress_bar 100
+  printf "\n"
+
+  rm -f "$fifo"
+  if [ $status -ne 0 ]; then
+    echo "whisper-cli failed; log (last 200 lines):"
+    tail -n 200 "$log" || true
+  fi
+  rm -f "$log"
+  return $status
+}
+
 file_hash() {
   if command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "$1" | awk '{print $1}'
@@ -247,15 +305,7 @@ process_audio() {
   if [ "$REUSE_TRANSCRIPT" = "true" ] && [ -f "$t" ]; then
     echo "Reusing existing transcript: $t"
   else
-    with_spinner "Transcribing (ru)" \
-      whisper-cli -ng \
-      -m "$WHISPER_MODEL_PATH" \
-      -f "$audio" \
-      -l ru \
-      -otxt \
-      -of "${t%.txt}" \
-      --carry-initial-prompt \
-      -np || {
+    transcribe_with_progress "$audio" "$t" || {
       remove_lock
       return
     }
