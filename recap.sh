@@ -344,10 +344,20 @@ process_interactive() {
         --preview 'p={}; base="${p##*/}"; stem="${base%.*}"; t="$TRANSCRIPT_DIR/$stem.txt"; s="$SUMMARY_DIR/$stem.summary.txt"; echo "=== Transcript: $t ==="; [ -f "$t" ] && sed -n "1,200p" "$t" || echo "(no transcript yet)"; echo; echo "=== Summary: $s ==="; [ -f "$s" ] && sed -n "1,200p" "$s" || echo "(no summary yet)"' \
         --preview-window=right,70% || true
   )
-  [ -z "$file" ] && return
+  [ -z "$file" ] && return 0
 
-  # Manual processing always reprocesses (clears artifacts first)
-  clear_artifacts "$file"
+  # Manual processing respects reuse toggle:
+  # - If REUSE_TRANSCRIPT=true: keep transcript, drop summary and hash to force re-summarize
+  # - If REUSE_TRANSCRIPT=false: clear all artifacts and fully reprocess
+  if [ "$REUSE_TRANSCRIPT" = "true" ]; then
+    h=$(file_hash "$file")
+    grep -v -F "$h" "$HASH_DB" >"$HASH_DB.tmp" 2>/dev/null || :
+    mv "$HASH_DB.tmp" "$HASH_DB"
+    s="$(summary_path "$file")"
+    [ -f "$s" ] && rm -f "$s"
+  else
+    clear_artifacts "$file"
+  fi
   process_audio "$file"
 }
 
@@ -361,7 +371,7 @@ process_interactive_reuse_transcript() {
         --preview 'p={}; base="${p##*/}"; stem="${base%.*}"; t="$TRANSCRIPT_DIR/$stem.txt"; s="$SUMMARY_DIR/$stem.summary.txt"; echo "=== Transcript: $t ==="; [ -f "$t" ] && sed -n "1,200p" "$t" || echo "(no transcript yet)"; echo; echo "=== Summary (existing will be overwritten): $s ==="; [ -f "$s" ] && sed -n "1,120p" "$s" || echo "(no summary yet)"' \
         --preview-window=right,70% || true
   )
-  [ -z "$file" ] && return
+  [ -z "$file" ] && return 0
 
   # Ensure this run is not skipped due to existing hash
   h=$(file_hash "$file")
@@ -372,7 +382,8 @@ process_interactive_reuse_transcript() {
   s="$(summary_path "$file")"
   [ -f "$s" ] && rm -f "$s"
 
-  process_audio "$file"
+  # Force reuse transcript for this action regardless of global toggle
+  REUSE_TRANSCRIPT=true process_audio "$file"
 }
 
 view_summaries() {
@@ -384,7 +395,7 @@ view_summaries() {
         --preview 'sed -n "1,200p" {}' \
         --preview-window=right,70% || true
   )
-  [ -z "$file" ] && return
+  [ -z "$file" ] && return 0
   open_text "$file"
 }
 
@@ -397,7 +408,7 @@ view_transcripts() {
         --preview 'sed -n "1,200p" {}' \
         --preview-window=right,70% || true
   )
-  [ -z "$file" ] && return
+  [ -z "$file" ] && return 0
   open_text "$file"
 }
 
@@ -476,7 +487,7 @@ watch_loop() {
   echo "Press Ctrl+C to return to menu."
   echo
 
-  trap 'echo; echo "Stopped watching."; trap - INT; return' INT
+  trap 'echo; echo "Stopped watching."; trap - INT; return 0' INT
 
   if command -v fswatch >/dev/null 2>&1; then
     fswatch -0 "$WATCH_DIR" | while IFS= read -r -d '' path; do
@@ -501,25 +512,49 @@ edit_prompt() {
   open_text "$PROMPT_FILE"
 }
 
+settings_menu() {
+  while :; do
+    reuse_label="Reuse transcript (currently: ${REUSE_TRANSCRIPT})"
+    choice=$(
+      printf "%s\n" \
+        "Select summary model (persistent)" \
+        "Select whisper model (persistent)" \
+        "Select watched directory" \
+        "Select results directory" \
+        "$reuse_label" \
+        "Edit prompt" \
+        "Back" |
+        fzf --no-sort --tac --prompt="settings > " --header="Settings" || true
+    )
+
+    [ -z "$choice" ] && break
+
+    case "$choice" in
+    "Select summary model (persistent)") select_summary_model ;;
+    "Select whisper model (persistent)") select_whisper_model ;;
+    "Select watched directory") select_watch_dir ;;
+    "Select results directory") select_results_dir ;;
+    "$reuse_label") toggle_reuse_transcript ;;
+    "Edit prompt") edit_prompt ;;
+    "Back") break ;;
+    esac
+  done
+  return 0
+}
+
 ### -------------------------
 ### Main menu
 ### -------------------------
 
 while :; do
-  reuse_label="Reuse transcript (currently: ${REUSE_TRANSCRIPT})"
   choice=$(
     printf "%s\n" \
-      "Reprocess audio (manual)" \
+      "Reprocess audio (transcript and summary)" \
       "Reprocess summary (reuse transcript)" \
       "View summaries" \
       "View transcripts" \
-      "Select summary model (persistent)" \
-      "Select whisper model (persistent)" \
-      "Select watched directory" \
-      "Select results directory" \
-      "$reuse_label" \
+      "Settings" \
       "Start watch loop" \
-      "Edit prompt" \
       "Quit" |
       fzf --no-sort --tac --prompt="recap > " --header="Audio recap CLI (ru)" || true
   )
@@ -527,17 +562,12 @@ while :; do
   [ -z "$choice" ] && continue
 
   case "$choice" in
-  "Reprocess audio (manual)") process_interactive ;;
+  "Reprocess audio (transcript and summary)") process_interactive ;;
   "Reprocess summary (reuse transcript)") process_interactive_reuse_transcript ;;
   "View summaries") view_summaries ;;
   "View transcripts") view_transcripts ;;
-  "Select summary model (persistent)") select_summary_model ;;
-  "Select whisper model (persistent)") select_whisper_model ;;
-  "Select watched directory") select_watch_dir ;;
-  "Select results directory") select_results_dir ;;
-  "$reuse_label") toggle_reuse_transcript ;;
+  "Settings") settings_menu ;;
   "Start watch loop") watch_loop ;;
-  "Edit prompt") edit_prompt ;;
   "Quit") exit 0 ;;
   esac
 done

@@ -51,15 +51,18 @@ sh ./recap.sh
 
 Menu highlights:
 
-- "Reprocess audio (manual)" — pick an audio file (sorted by newest); preview shows existing transcript and summary; always clears artifacts and reprocesses. During transcription, a live progress bar is shown based on `whisper-cli -pp` output
+- "Reprocess audio (manual)" — pick an audio file (sorted by newest); preview shows existing transcript and summary. If "Reuse transcript" is ON, keeps the transcript, clears only the summary and hash, and re-summarizes; if OFF, clears all artifacts and fully reprocesses. During transcription, a live progress bar is shown based on `whisper-cli -pp` output
 - "Reprocess summary (reuse transcript)" — rebuilds summary using existing transcript (skips re-transcription); useful when adjusting prompt or summary model
 - "Start watch loop" — automatically processes new audio in `WATCH_DIR`
 - "View summaries" — open a summary (newest first) with preview
 - "View transcripts" — open a transcript (newest first) with preview
-- "Select summary model (persistent)" — change ollama model
-- "Select whisper model (persistent)" — change whisper.cpp model file
-- "Reuse transcript (currently: on/off)" — toggle persistent behavior to reuse transcript when present in automated/manual processing
-- "Edit prompt" — customize summary prompt
+- "Settings" — configuration submenu:
+  - "Select summary model (persistent)" — change ollama model
+  - "Select whisper model (persistent)" — change whisper.cpp model file
+  - "Select watched directory" — change source directory for audio files
+  - "Select results directory" — change base directory for transcripts/summaries
+  - "Reuse transcript (currently: on/off)" — toggle reusing transcripts when present
+  - "Edit prompt" — customize summary prompt
 
 ## Linux support
 
