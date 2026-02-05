@@ -4,6 +4,11 @@ set -eu
 # Ensure Homebrew binaries are visible in non-interactive shells
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
+# OS detection
+OS_NAME="$(uname -s)"
+is_macos() { [ "$OS_NAME" = "Darwin" ]; }
+is_linux() { [ "$OS_NAME" = "Linux" ]; }
+
 ### -------------------------
 ### Config
 ### -------------------------
@@ -16,8 +21,9 @@ mkdir -p "$CONFIG_DIR"
 if [ ! -f "$CONFIG_FILE" ]; then
   cat >"$CONFIG_FILE" <<'EOF'
 WATCH_DIR="$HOME/recap/recordings"
-TRANSCRIPT_DIR="$HOME/recap/transcripts"
-SUMMARY_DIR="$HOME/recap/summaries"
+RESULT_DIR="$HOME/recap/results"
+TRANSCRIPT_DIR="$RESULT_DIR/transcripts"
+SUMMARY_DIR="$RESULT_DIR/summaries"
 
 WHISPER_MODEL_PATH="$HOME/.cache/whisper/ggml-large-v1.bin"
 SUMMARY_MODEL="llama3"
@@ -28,13 +34,18 @@ fi
 . "$CONFIG_FILE"
 
 : "${WATCH_DIR:=$HOME/recap/recordings}"
-: "${TRANSCRIPT_DIR:=$HOME/recap/transcripts}"
-: "${SUMMARY_DIR:=$HOME/recap/summaries}"
+: "${RESULT_DIR:=$HOME/recap/results}"
+# If transcripts/summaries not defined by config, derive from RESULT_DIR
+: "${TRANSCRIPT_DIR:=$RESULT_DIR/transcripts}"
+: "${SUMMARY_DIR:=$RESULT_DIR/summaries}"
 : "${WHISPER_MODEL_PATH:=$HOME/.cache/whisper/ggml-large-v1.bin}"
 : "${SUMMARY_MODEL:=llama3}"
 : "${PROMPT_FILE:=$HOME/.config/recap/prompt.txt}"
 
 mkdir -p "$WATCH_DIR" "$TRANSCRIPT_DIR" "$SUMMARY_DIR" "$(dirname "$PROMPT_FILE")"
+
+# Export for child processes (fzf preview, sh -c, etc.)
+export WATCH_DIR RESULT_DIR TRANSCRIPT_DIR SUMMARY_DIR WHISPER_MODEL_PATH SUMMARY_MODEL PROMPT_FILE
 
 HASH_DB="$SUMMARY_DIR/.hashes"
 [ -f "$HASH_DB" ] || : >"$HASH_DB"
@@ -62,11 +73,24 @@ require_cmd() {
   }
 }
 
+# Optional alt command checker (any of)
+require_any_cmd() {
+  for c in "$@"; do
+    if command -v "$c" >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+  echo "Missing required command (one of): $*" >&2
+  exit 1
+}
+
 require_cmd whisper-cli
 require_cmd ollama
 require_cmd fzf
-require_cmd fswatch
-require_cmd shasum
+# watcher: fswatch (macOS) or inotifywait (Linux)
+require_any_cmd fswatch inotifywait
+# hash: shasum (macOS) or sha256sum (Linux)
+require_any_cmd shasum sha256sum
 
 cleanup() {
   # Kill any running whisper-cli started by this user
@@ -107,17 +131,55 @@ with_spinner() {
 ### Utilities
 ### -------------------------
 
-file_hash() { shasum -a 256 "$1" | awk '{print $1}'; }
+sed_inplace() {
+  if is_macos; then sed -i '' "$@"; else sed -i "$@"; fi
+}
+
+open_text() {
+  f="$1"
+  if is_macos; then
+    open -a TextEdit "$f" 2>/dev/null || open "$f" 2>/dev/null || ${EDITOR:-nano} "$f"
+  else
+    xdg-open "$f" >/dev/null 2>&1 || ${EDITOR:-nano} "$f"
+  fi
+}
+
+file_hash() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    sha256sum "$1" | awk '{print $1}'
+  fi
+}
 already_processed() { grep -q "$1" "$HASH_DB"; }
 record_hash() { echo "$1" >>"$HASH_DB"; }
 
-transcript_path() { echo "$TRANSCRIPT_DIR/$(basename "$1").txt"; }
-summary_path() { echo "$SUMMARY_DIR/$(basename "$1").summary.txt"; }
+basename_no_ext() {
+  bn="$(basename "$1")"
+  printf '%s' "${bn%.*}"
+}
+transcript_path() { echo "$TRANSCRIPT_DIR/$(basename_no_ext "$1").txt"; }
+summary_path() { echo "$SUMMARY_DIR/$(basename_no_ext "$1").summary.txt"; }
+
+list_files_by_mtime_desc() {
+  dir="$1"
+  if is_macos; then
+    # macOS stat
+    find "$dir" -maxdepth 1 -type f ! -name '.*' -exec stat -f '%m %N' {} + |
+      sort -nr |
+      cut -d' ' -f2-
+  else
+    # GNU find
+    find "$dir" -maxdepth 1 -type f ! -name '.*' -printf '%T@ %p\n' |
+      sort -nr |
+      cut -d' ' -f2-
+  fi
+}
 
 clear_artifacts() {
   audio="$1"
   t="$(transcript_path "$audio")"
-  s="$(summary_path "$t")"
+  s="$(summary_path "$audio")"
   [ -f "$t" ] && rm -f "$t"
   [ -f "$s" ] && rm -f "$s"
   h=$(file_hash "$audio")
@@ -152,7 +214,7 @@ process_audio() {
   already_processed "$h" && return
 
   t="$(transcript_path "$audio")"
-  s="$(summary_path "$t")"
+  s="$(summary_path "$audio")"
 
   with_spinner "Transcribing (ru)" \
     whisper-cli -ng \
@@ -186,42 +248,58 @@ process_audio() {
 ### Actions
 ### -------------------------
 
-manual_process() {
+process_interactive() {
   file=$(
-    find "$WATCH_DIR" -maxdepth 1 -type f ! -name '.*' |
-      fzf --no-sort --prompt="Audio > " --header="Manual process" || true
+    list_files_by_mtime_desc "$WATCH_DIR" |
+      fzf --no-sort \
+        --prompt="Audio > " \
+        --header="Reprocess audio (newest first)" \
+        --preview 'p={}; base="${p##*/}"; stem="${base%.*}"; t="$TRANSCRIPT_DIR/$stem.txt"; s="$SUMMARY_DIR/$stem.summary.txt"; echo "=== Transcript: $t ==="; [ -f "$t" ] && sed -n "1,200p" "$t" || echo "(no transcript yet)"; echo; echo "=== Summary: $s ==="; [ -f "$s" ] && sed -n "1,200p" "$s" || echo "(no summary yet)"' \
+        --preview-window=right,70% || true
   )
   [ -z "$file" ] && return
-  process_audio "$file"
-}
 
-reprocess_audio() {
-  file=$(
-    find "$WATCH_DIR" -maxdepth 1 -type f ! -name '.*' |
-      fzf --no-sort --prompt="Reprocess > " --header="Clear + reprocess" || true
-  )
-  [ -z "$file" ] && return
+  # Manual processing always reprocesses (clears artifacts first)
   clear_artifacts "$file"
   process_audio "$file"
 }
 
 view_summaries() {
   file=$(
-    find "$SUMMARY_DIR" -maxdepth 1 -type f ! -name '.*' |
-      fzf --no-sort --prompt="Summary > " --header="Summaries" || true
+    list_files_by_mtime_desc "$SUMMARY_DIR" |
+      fzf --no-sort \
+        --prompt="Summary > " \
+        --header="Summaries (newest first)" \
+        --preview 'sed -n "1,200p" {}' \
+        --preview-window=right,70% || true
   )
   [ -z "$file" ] && return
-  open -a TextEdit "$file"
+  open_text "$file"
 }
 
-select_model() {
+view_transcripts() {
+  file=$(
+    list_files_by_mtime_desc "$TRANSCRIPT_DIR" |
+      fzf --no-sort \
+        --prompt="Transcript > " \
+        --header="Transcripts (newest first)" \
+        --preview 'sed -n "1,200p" {}' \
+        --preview-window=right,70% || true
+  )
+  [ -z "$file" ] && return
+  open_text "$file"
+}
+
+select_summary_model() {
+  ensure_ollama
   model=$(
     ollama list | awk 'NR>1 {print $1}' |
       fzf --no-sort --prompt="Model > " --header="Select summary model" || true
   )
+  stop_ollama
   [ -z "$model" ] && return
   SUMMARY_MODEL="$model"
-  sed -i '' "s/^SUMMARY_MODEL=.*/SUMMARY_MODEL=\"$SUMMARY_MODEL\"/" "$CONFIG_FILE"
+  sed_inplace "s/^SUMMARY_MODEL=.*/SUMMARY_MODEL=\"$SUMMARY_MODEL\"/" "$CONFIG_FILE"
 }
 
 select_watch_dir() {
@@ -232,18 +310,41 @@ select_watch_dir() {
   [ -z "$dir" ] && return
 
   WATCH_DIR="$dir"
-  TRANSCRIPT_DIR="$WATCH_DIR/transcripts"
-  SUMMARY_DIR="$WATCH_DIR/summaries"
+  mkdir -p "$WATCH_DIR"
+  sed_inplace \
+    -e "s|^WATCH_DIR=.*|WATCH_DIR=\"$WATCH_DIR\"|" \
+    "$CONFIG_FILE"
+}
 
+select_results_dir() {
+  dir=$(
+    find "$HOME" -type d ! -name '.*' 2>/dev/null |
+      fzf --no-sort --prompt="Directory > " --header="Select results directory" || true
+  )
+  [ -z "$dir" ] && return
+
+  RESULT_DIR="$dir"
+  TRANSCRIPT_DIR="$RESULT_DIR/transcripts"
+  SUMMARY_DIR="$RESULT_DIR/summaries"
   mkdir -p "$TRANSCRIPT_DIR" "$SUMMARY_DIR"
   HASH_DB="$SUMMARY_DIR/.hashes"
   [ -f "$HASH_DB" ] || : >"$HASH_DB"
 
-  sed -i '' \
-    -e "s|^WATCH_DIR=.*|WATCH_DIR=\"$WATCH_DIR\"|" \
+  sed_inplace \
+    -e "s|^RESULT_DIR=.*|RESULT_DIR=\"$RESULT_DIR\"|" \
     -e "s|^TRANSCRIPT_DIR=.*|TRANSCRIPT_DIR=\"$TRANSCRIPT_DIR\"|" \
     -e "s|^SUMMARY_DIR=.*|SUMMARY_DIR=\"$SUMMARY_DIR\"|" \
     "$CONFIG_FILE"
+}
+
+select_whisper_model() {
+  models_dir="${WHISPER_MODELS_DIR:-$HOME/.cache/whisper}"
+  mkdir -p "$models_dir"
+  model_file=$(find "$models_dir" -maxdepth 1 -type f -name 'ggml-*.bin' 2>/dev/null | sed 's#.*/##' |
+    fzf --no-sort --prompt="Whisper > " --header="Select whisper model (from $models_dir)" || true)
+  [ -z "$model_file" ] && return
+  WHISPER_MODEL_PATH="$models_dir/$model_file"
+  sed_inplace "s|^WHISPER_MODEL_PATH=.*|WHISPER_MODEL_PATH=\"$WHISPER_MODEL_PATH\"|" "$CONFIG_FILE"
 }
 
 watch_loop() {
@@ -254,17 +355,27 @@ watch_loop() {
 
   trap 'echo; echo "Stopped watching."; trap - INT; return' INT
 
-  fswatch -0 "$WATCH_DIR" | while IFS= read -r -d '' path; do
-    case "$path" in
-    *.mp3 | *.wav | *.m4a | *.flac | *.ogg) process_audio "$path" ;;
-    esac
-  done
+  if command -v fswatch >/dev/null 2>&1; then
+    fswatch -0 "$WATCH_DIR" | while IFS= read -r -d '' path; do
+      case "$path" in
+      *.mp3 | *.wav | *.m4a | *.flac | *.ogg) process_audio "$path" ;;
+      esac
+    done
+  elif command -v inotifywait >/dev/null 2>&1; then
+    inotifywait -m -e close_write,create,move --format '%w%f' "$WATCH_DIR" | while IFS= read -r path; do
+      case "$path" in
+      *.mp3 | *.wav | *.m4a | *.flac | *.ogg) process_audio "$path" ;;
+      esac
+    done
+  else
+    echo "No watcher available (install fswatch or inotify-tools)." >&2
+  fi
 
   trap - INT
 }
 
 edit_prompt() {
-  open -a TextEdit "$PROMPT_FILE"
+  open_text "$PROMPT_FILE"
 }
 
 ### -------------------------
@@ -274,11 +385,13 @@ edit_prompt() {
 while :; do
   choice=$(
     printf "%s\n" \
-      "Manual process audio" \
-      "Reprocess audio (clear artifacts)" \
+      "Reprocess audio (manual)" \
       "View summaries" \
-      "Select model (persistent)" \
+      "View transcripts" \
+      "Select summary model (persistent)" \
+      "Select whisper model (persistent)" \
       "Select watched directory" \
+      "Select results directory" \
       "Start watch loop" \
       "Edit prompt" \
       "Quit" |
@@ -288,11 +401,13 @@ while :; do
   [ -z "$choice" ] && continue
 
   case "$choice" in
-  "Manual process audio") manual_process ;;
-  "Reprocess audio (clear artifacts)") reprocess_audio ;;
+  "Reprocess audio (manual)") process_interactive ;;
   "View summaries") view_summaries ;;
-  "Select model (persistent)") select_model ;;
+  "View transcripts") view_transcripts ;;
+  "Select summary model (persistent)") select_summary_model ;;
+  "Select whisper model (persistent)") select_whisper_model ;;
   "Select watched directory") select_watch_dir ;;
+  "Select results directory") select_results_dir ;;
   "Start watch loop") watch_loop ;;
   "Edit prompt") edit_prompt ;;
   "Quit") exit 0 ;;

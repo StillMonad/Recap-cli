@@ -1,0 +1,16 @@
+pkgname=recap
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Audio recap CLI (ru) using whisper.cpp and ollama"
+arch=("any")
+url="https://github.com/your/repo"
+license=("MIT")
+depends=("fzf" "ollama" "inotify-tools")
+makedepends=()
+source=("${pkgname}-${pkgver}.tar.gz::https://example.com/${pkgname}-${pkgver}.tar.gz")
+sha256sums=("REPLACE_ME")
+
+package() {
+  install -Dm755 "${srcdir}/${pkgname}-${pkgver}/recap.sh" "${pkgdir}/usr/bin/recap"
+}
+
