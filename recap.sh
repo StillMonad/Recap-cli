@@ -28,6 +28,8 @@ SUMMARY_DIR="$RESULT_DIR/summaries"
 WHISPER_MODEL_PATH="$HOME/.cache/whisper/ggml-large-v1.bin"
 SUMMARY_MODEL="llama3"
 PROMPT_FILE="$HOME/.config/recap/prompt.txt"
+# When true and a transcript file already exists, skip re-transcribing
+REUSE_TRANSCRIPT="true"
 EOF
 fi
 
@@ -41,11 +43,14 @@ fi
 : "${WHISPER_MODEL_PATH:=$HOME/.cache/whisper/ggml-large-v1.bin}"
 : "${SUMMARY_MODEL:=llama3}"
 : "${PROMPT_FILE:=$HOME/.config/recap/prompt.txt}"
+# Whether to reuse existing transcript files (skip whisper when present)
+: "${REUSE_TRANSCRIPT:=true}"
 
 mkdir -p "$WATCH_DIR" "$TRANSCRIPT_DIR" "$SUMMARY_DIR" "$(dirname "$PROMPT_FILE")"
 
 # Export for child processes (fzf preview, sh -c, etc.)
 export WATCH_DIR RESULT_DIR TRANSCRIPT_DIR SUMMARY_DIR WHISPER_MODEL_PATH SUMMARY_MODEL PROMPT_FILE
+export REUSE_TRANSCRIPT
 
 HASH_DB="$SUMMARY_DIR/.hashes"
 [ -f "$HASH_DB" ] || : >"$HASH_DB"
@@ -239,18 +244,22 @@ process_audio() {
   t="$(transcript_path "$audio")"
   s="$(summary_path "$audio")"
 
-  with_spinner "Transcribing (ru)" \
-    whisper-cli -ng \
-    -m "$WHISPER_MODEL_PATH" \
-    -f "$audio" \
-    -l ru \
-    -otxt \
-    -of "${t%.txt}" \
-    --carry-initial-prompt \
-    -np || {
-    remove_lock
-    return
-  }
+  if [ "$REUSE_TRANSCRIPT" = "true" ] && [ -f "$t" ]; then
+    echo "Reusing existing transcript: $t"
+  else
+    with_spinner "Transcribing (ru)" \
+      whisper-cli -ng \
+      -m "$WHISPER_MODEL_PATH" \
+      -f "$audio" \
+      -l ru \
+      -otxt \
+      -of "${t%.txt}" \
+      --carry-initial-prompt \
+      -np || {
+      remove_lock
+      return
+    }
+  fi
 
   ensure_ollama
 
@@ -289,6 +298,30 @@ process_interactive() {
 
   # Manual processing always reprocesses (clears artifacts first)
   clear_artifacts "$file"
+  process_audio "$file"
+}
+
+# Rebuild summary only, reusing existing transcript if available
+process_interactive_reuse_transcript() {
+  file=$(
+    list_files_by_mtime_desc "$WATCH_DIR" |
+      fzf --no-sort \
+        --prompt="Audio > " \
+        --header="Rebuild summary (reuse transcript)" \
+        --preview 'p={}; base="${p##*/}"; stem="${base%.*}"; t="$TRANSCRIPT_DIR/$stem.txt"; s="$SUMMARY_DIR/$stem.summary.txt"; echo "=== Transcript: $t ==="; [ -f "$t" ] && sed -n "1,200p" "$t" || echo "(no transcript yet)"; echo; echo "=== Summary (existing will be overwritten): $s ==="; [ -f "$s" ] && sed -n "1,120p" "$s" || echo "(no summary yet)"' \
+        --preview-window=right,70% || true
+  )
+  [ -z "$file" ] && return
+
+  # Ensure this run is not skipped due to existing hash
+  h=$(file_hash "$file")
+  grep -v -F "$h" "$HASH_DB" >"$HASH_DB.tmp" 2>/dev/null || :
+  mv "$HASH_DB.tmp" "$HASH_DB"
+
+  # Do not delete transcript; optionally remove only summary (it will be overwritten anyway)
+  s="$(summary_path "$file")"
+  [ -f "$s" ] && rm -f "$s"
+
   process_audio "$file"
 }
 
@@ -377,6 +410,16 @@ select_whisper_model() {
   sed_inplace "s|^WHISPER_MODEL_PATH=.*|WHISPER_MODEL_PATH=\"$WHISPER_MODEL_PATH\"|" "$CONFIG_FILE"
 }
 
+toggle_reuse_transcript() {
+  if [ "$REUSE_TRANSCRIPT" = "true" ]; then
+    REUSE_TRANSCRIPT="false"
+  else
+    REUSE_TRANSCRIPT="true"
+  fi
+  sed_inplace "s/^REUSE_TRANSCRIPT=.*/REUSE_TRANSCRIPT=\"$REUSE_TRANSCRIPT\"/" "$CONFIG_FILE"
+  echo "Reuse transcript is now: $REUSE_TRANSCRIPT"
+}
+
 watch_loop() {
   echo "Watching directory:"
   echo "  $WATCH_DIR"
@@ -413,15 +456,18 @@ edit_prompt() {
 ### -------------------------
 
 while :; do
+  reuse_label="Reuse transcript (currently: ${REUSE_TRANSCRIPT})"
   choice=$(
     printf "%s\n" \
       "Reprocess audio (manual)" \
+      "Reprocess summary (reuse transcript)" \
       "View summaries" \
       "View transcripts" \
       "Select summary model (persistent)" \
       "Select whisper model (persistent)" \
       "Select watched directory" \
       "Select results directory" \
+      "$reuse_label" \
       "Start watch loop" \
       "Edit prompt" \
       "Quit" |
@@ -432,12 +478,14 @@ while :; do
 
   case "$choice" in
   "Reprocess audio (manual)") process_interactive ;;
+  "Reprocess summary (reuse transcript)") process_interactive_reuse_transcript ;;
   "View summaries") view_summaries ;;
   "View transcripts") view_transcripts ;;
   "Select summary model (persistent)") select_summary_model ;;
   "Select whisper model (persistent)") select_whisper_model ;;
   "Select watched directory") select_watch_dir ;;
   "Select results directory") select_results_dir ;;
+  "$reuse_label") toggle_reuse_transcript ;;
   "Start watch loop") watch_loop ;;
   "Edit prompt") edit_prompt ;;
   "Quit") exit 0 ;;

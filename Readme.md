@@ -34,6 +34,7 @@ On first run a config is created at `~/.config/recap/recap.conf`. Key options:
 - `SUMMARY_DIR`: derived as `$RESULT_DIR/summaries`
 - `WHISPER_MODEL_PATH`: path to `ggml-*.bin` model file
 - `SUMMARY_MODEL`: ollama model name (e.g. `llama3`)
+- `REUSE_TRANSCRIPT`: when `true`, skip whisper if transcript already exists
 
 You can change directories via menu items:
 
@@ -51,11 +52,13 @@ sh ./recap.sh
 Menu highlights:
 
 - "Reprocess audio (manual)" — pick an audio file (sorted by newest); preview shows existing transcript and summary; always clears artifacts and reprocesses
+- "Reprocess summary (reuse transcript)" — rebuilds summary using existing transcript (skips re-transcription); useful when adjusting prompt or summary model
 - "Start watch loop" — automatically processes new audio in `WATCH_DIR`
 - "View summaries" — open a summary (newest first) with preview
 - "View transcripts" — open a transcript (newest first) with preview
 - "Select summary model (persistent)" — change ollama model
 - "Select whisper model (persistent)" — change whisper.cpp model file
+- "Reuse transcript (currently: on/off)" — toggle persistent behavior to reuse transcript when present in automated/manual processing
 - "Edit prompt" — customize summary prompt
 
 ## Linux support
