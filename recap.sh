@@ -49,6 +49,8 @@ export WATCH_DIR RESULT_DIR TRANSCRIPT_DIR SUMMARY_DIR WHISPER_MODEL_PATH SUMMAR
 
 HASH_DB="$SUMMARY_DIR/.hashes"
 [ -f "$HASH_DB" ] || : >"$HASH_DB"
+LOCKS_DIR="$SUMMARY_DIR/.locks"
+mkdir -p "$LOCKS_DIR"
 
 IGNORE_FILE="$WATCH_DIR/.recapignore"
 
@@ -185,6 +187,8 @@ clear_artifacts() {
   h=$(file_hash "$audio")
   grep -v -F "$h" "$HASH_DB" >"$HASH_DB.tmp" 2>/dev/null || :
   mv "$HASH_DB.tmp" "$HASH_DB"
+  # remove any inflight lock
+  [ -d "$LOCKS_DIR/$h" ] && rmdir "$LOCKS_DIR/$h" 2>/dev/null || true
 }
 
 ollama_running() {
@@ -211,7 +215,15 @@ process_audio() {
   sleep 2
 
   h=$(file_hash "$audio")
+  # Debounce: skip if already processed or currently processing
+  [ -d "$LOCKS_DIR/$h" ] && return
   already_processed "$h" && return
+
+  # Acquire lock (mkdir is atomic); if fails, another run is in-flight
+  if ! mkdir "$LOCKS_DIR/$h" 2>/dev/null; then
+    return
+  fi
+  remove_lock() { rmdir "$LOCKS_DIR/$h" 2>/dev/null || true; }
 
   t="$(transcript_path "$audio")"
   s="$(summary_path "$audio")"
@@ -224,7 +236,7 @@ process_audio() {
     -otxt \
     -of "${t%.txt}" \
     --carry-initial-prompt \
-    -np || return
+    -np || { remove_lock; return; }
 
   ensure_ollama
 
@@ -237,11 +249,12 @@ process_audio() {
       echo
       cat "$2"
     } | ollama run "$3" >"$4"
-  ' sh "$PROMPT_FILE" "$t" "$SUMMARY_MODEL" "$s" || return
+  ' sh "$PROMPT_FILE" "$t" "$SUMMARY_MODEL" "$s" || { remove_lock; return; }
 
   stop_ollama
 
   record_hash "$h"
+  remove_lock
 }
 
 ### -------------------------
@@ -329,6 +342,8 @@ select_results_dir() {
   mkdir -p "$TRANSCRIPT_DIR" "$SUMMARY_DIR"
   HASH_DB="$SUMMARY_DIR/.hashes"
   [ -f "$HASH_DB" ] || : >"$HASH_DB"
+  LOCKS_DIR="$SUMMARY_DIR/.locks"
+  mkdir -p "$LOCKS_DIR"
 
   sed_inplace \
     -e "s|^RESULT_DIR=.*|RESULT_DIR=\"$RESULT_DIR\"|" \
